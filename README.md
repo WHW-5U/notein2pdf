@@ -22,7 +22,7 @@ Convert **Notein (一笔记)** `.in` notebooks and full backup `.zip` archives i
 ## Installation / 安装
 
 ```bash
-git clone https://github.com/Trash-Binbin/notein2pdf.git
+git clone https://github.com/WHW-5U/notein2pdf.git
 cd notein2pdf
 pip install -e .
 ```

@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pymupdf
+from PIL import Image
 
 INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -103,6 +104,105 @@ def compose_color_to_rgba(val: Optional[int]) -> Tuple[Tuple[float, float, float
     return (r, g, b), a
 
 
+def parse_html_textbox(raw_html: str, default_size: float, default_color: Optional[int]):
+    """Extract clean multiline text, dominant font size, and RGB color from Notein textbox HTML."""
+    # Extract first explicit font-size (px) and hex color if present
+    m_sz = re.search(r"font-size\s*:\s*([0-9.]+)\s*px", raw_html, re.I)
+    font_px = float(m_sz.group(1)) if m_sz else float(default_size or 18.0)
+
+    m_col = re.search(r"color\s*:\s*#([0-9a-fA-F]{6})", raw_html, re.I)
+    if m_col:
+        hx = m_col.group(1)
+        rgb = (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
+    else:
+        rgb, _ = argb_int_to_rgba(default_color)
+
+    # Preserve line breaks from <br>, </div>, </p>
+    s = re.sub(r"<br\s*/?>", "\n", raw_html, flags=re.I)
+    s = re.sub(r"</(?:div|p|li)>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = html.unescape(s)
+    # Collapse Windows newlines & extra trailing blank lines
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    return s, font_px, rgb
+
+
+def draw_paper_background(page, theme: dict, canvas_w: float, canvas_h: float, scale: float):
+    """Render Notein paper color and ruled/grid/dot background templates."""
+    if not theme or not isinstance(theme, dict):
+        return
+    t_type = theme.get("type", "")
+    if "PdfPaperTheme" in t_type:
+        return
+
+    # 1. Paper fill color
+    bg_color_int = None
+    if "baseTheme" in theme and isinstance(theme["baseTheme"], dict):
+        bg_color_int = theme["baseTheme"].get("color")
+    elif "color" in theme:
+        bg_color_int = theme.get("color")
+
+    if bg_color_int is not None and bg_color_int != 0:
+        rgb, a = argb_int_to_rgba(bg_color_int)
+        # Skip pure white (1,1,1) to keep PDF minimal
+        if a > 0.05 and not (rgb[0] > 0.99 and rgb[1] > 0.99 and rgb[2] > 0.99):
+            sh = page.new_shape()
+            sh.draw_rect(pymupdf.Rect(0, 0, canvas_w * scale, canvas_h * scale))
+            sh.finish(color=None, fill=rgb, fill_opacity=a)
+            sh.commit()
+
+    # 2. Ruled / Grid / Dot patterns from paperStyle
+    pstyle = theme.get("paperStyle")
+    if not isinstance(pstyle, dict):
+        return
+    stype = (pstyle.get("type") or "").lower()
+    if "blank" in stype:
+        return
+
+    line_rgb = (0.82, 0.84, 0.88)
+    if pstyle.get("lineColor"):
+        line_rgb, _ = argb_int_to_rgba(pstyle["lineColor"])
+    step = float(pstyle.get("lineSpacing") or pstyle.get("gridSize") or pstyle.get("spacing") or 48.0)
+    if step < 10.0:
+        step = 48.0
+
+    w_pt, h_pt = canvas_w * scale, canvas_h * scale
+    step_pt = step * scale
+
+    if "grid" in stype or "square" in stype:
+        sh = page.new_shape()
+        x = step_pt
+        while x < w_pt:
+            sh.draw_line(pymupdf.Point(x, 0), pymupdf.Point(x, h_pt))
+            x += step_pt
+        y = step_pt
+        while y < h_pt:
+            sh.draw_line(pymupdf.Point(0, y), pymupdf.Point(w_pt, y))
+            y += step_pt
+        sh.finish(color=line_rgb, width=0.4, stroke_opacity=0.65)
+        sh.commit()
+    elif "line" in stype or "rule" in stype or "cornell" in stype:
+        sh = page.new_shape()
+        y = step_pt * 2.0
+        while y < h_pt - step_pt * 0.5:
+            sh.draw_line(pymupdf.Point(0, y), pymupdf.Point(w_pt, y))
+            y += step_pt
+        sh.finish(color=line_rgb, width=0.45, stroke_opacity=0.7)
+        sh.commit()
+    elif "dot" in stype:
+        sh = page.new_shape()
+        y = step_pt
+        while y < h_pt:
+            x = step_pt
+            while x < w_pt:
+                sh.draw_circle(pymupdf.Point(x, y), 0.7)
+                x += step_pt
+            y += step_pt
+        sh.finish(color=None, fill=line_rgb, fill_opacity=0.75)
+        sh.commit()
+
+
 def decode_stroke(
     record_json: Optional[str], ink_stroke_blob: Optional[bytes]
 ) -> Tuple[List[Tuple[float, float, float]], Tuple[float, float, float], float, float, bool, bool]:
@@ -170,7 +270,6 @@ def decode_stroke(
 
 
 def pressure_to_radius(p: float, base_w: float, scale: float, gamma: float = 1.35) -> float:
-    """Map stylus pressure [0..1] to half-width in PDF points."""
     p = max(0.0, min(1.0, p))
     if p < 0.04:
         return 0.0
@@ -189,7 +288,6 @@ def draw_pressure_stroke(
     alpha: float,
     gamma: float = 1.35,
 ) -> bool:
-    """Render a pressure-sensitive stroke as a smooth variable-width vector polygon ribbon."""
     filtered = []
     for x, y, p in pts_xyp:
         sx, sy = (x + off_x) * scale, (y + off_y) * scale
@@ -270,6 +368,23 @@ def draw_pressure_stroke(
     return drew
 
 
+def rotate_image_bytes(img_bytes: bytes, degrees_cw: float) -> bytes:
+    """Rotate image clockwise by degrees_cw (matching Android/Notein ImageEntity.rotation)."""
+    if abs(degrees_cw % 360.0) < 0.1:
+        return img_bytes
+    try:
+        im = Image.open(io.BytesIO(img_bytes))
+        if im.mode not in ("RGB", "RGBA"):
+            im = im.convert("RGBA")
+        # PIL.Image.rotate rotates counter-clockwise, so pass -degrees_cw
+        rotated = im.rotate(-degrees_cw, expand=True, resample=Image.BICUBIC)
+        buf = io.BytesIO()
+        rotated.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return img_bytes
+
+
 def convert_in_bytes_to_pdf(
     in_bytes: bytes,
     out_pdf_path: str,
@@ -320,11 +435,19 @@ def convert_in_bytes_to_pdf(
             pages_db = {}
             cols = [r[1] for r in cur.execute("PRAGMA table_info(PageEntity)").fetchall()]
             has_rot = "rotation_direction_index" in cols
+            has_theme = "paper_theme" in cols
             sel_cols = (
                 "id, paper_spec, page_orientation, paper_padding, unbounded, source, is_in_trash_bin"
                 + (", rotation_direction_index" if has_rot else ", 0")
+                + (", paper_theme" if has_theme else ", NULL")
             )
             for r in cur.execute(f"SELECT {sel_cols} FROM PageEntity").fetchall():
+                theme_obj = {}
+                if r[8]:
+                    try:
+                        theme_obj = json.loads(r[8])
+                    except Exception:
+                        theme_obj = {}
                 pages_db[r[0]] = {
                     "paper_spec": json.loads(r[1]) if r[1] else {},
                     "orientation": r[2] or "VERTICAL",
@@ -333,6 +456,7 @@ def convert_in_bytes_to_pdf(
                     "source": r[5],
                     "trash": bool(r[6]),
                     "rot_idx": r[7] or 0,
+                    "theme": theme_obj,
                 }
 
             scols = [r[1] for r in cur.execute("PRAGMA table_info(StrokeEntity)").fetchall()]
@@ -379,20 +503,24 @@ def convert_in_bytes_to_pdf(
             textboxes_by_page = {}
             link_ref_textboxes = {}
             try:
-                for tid, pid, lid, txt, tsize, color, l, t, r, b in cur.execute(
-                    "SELECT id, page_id, layer_id, text, text_size, default_text_color, left, top, right, bottom "
-                    "FROM TextBoxEntity ORDER BY creation_time ASC"
-                ).fetchall():
+                tcols = [r[1] for r in cur.execute("PRAGMA table_info(TextBoxEntity)").fetchall()]
+                has_bg = "background_color" in tcols
+                q_tb = (
+                    "SELECT id, page_id, layer_id, text, text_size, default_text_color, "
+                    + ("background_color" if has_bg else "0")
+                    + ", left, top, right, bottom FROM TextBoxEntity ORDER BY creation_time ASC"
+                )
+                for tid, pid, lid, txt, tsize, color, bg_col, l, t, r, b in cur.execute(q_tb).fetchall():
+                    entry_tb = (txt, tsize, color, bg_col, l, t, r, b)
                     if pid == "link_ref":
-                        link_ref_textboxes[tid] = (txt, tsize, color, l, t, r, b)
+                        link_ref_textboxes[tid] = entry_tb
                         continue
                     if visible_layers and lid and lid not in visible_layers:
                         continue
-                    textboxes_by_page.setdefault(pid, []).append((txt, tsize, color, l, t, r, b))
+                    textboxes_by_page.setdefault(pid, []).append(entry_tb)
             except Exception:
                 pass
 
-            # Resolve Notein DualLinkRefEntity (cross-note cropped screenshot excerpts + hyperlinks)
             duallinks_by_page = {}
             try:
                 for dl_id, pid, item_id, src_id, src_note_id, bounds_str, dl_l, dl_t, dl_r, dl_b in cur.execute(
@@ -401,7 +529,6 @@ def convert_in_bytes_to_pdf(
                 ).fetchall():
                     if not pid:
                         continue
-                    # Attach the referenced image or textbox onto the actual page_id
                     rect_tuple = None
                     if item_id in link_ref_images:
                         img_entry = link_ref_images[item_id]
@@ -410,11 +537,16 @@ def convert_in_bytes_to_pdf(
                     elif item_id in link_ref_textboxes:
                         tb_entry = link_ref_textboxes[item_id]
                         textboxes_by_page.setdefault(pid, []).append(tb_entry)
-                        rect_tuple = (tb_entry[3], tb_entry[4], tb_entry[5], tb_entry[6])
+                        rect_tuple = (tb_entry[4], tb_entry[5], tb_entry[6], tb_entry[7])
                     elif bounds_str:
                         try:
                             bd = json.loads(bounds_str)
-                            rect_tuple = (float(bd["left"]), float(bd["top"]), float(bd["right"]), float(bd["bottom"]))
+                            rect_tuple = (
+                                float(bd["left"]),
+                                float(bd["top"]),
+                                float(bd["right"]),
+                                float(bd["bottom"]),
+                            )
                         except Exception:
                             rect_tuple = (dl_l, dl_t, dl_r, dl_b)
                     if rect_tuple and src_note_id:
@@ -424,12 +556,20 @@ def convert_in_bytes_to_pdf(
 
             quotes_by_page = {}
             try:
-                for pid, lid, qtype, color, rect_list_str in cur.execute(
-                    "SELECT page_id, layer_id, type, color, rect_list FROM QuoteEntity"
-                ).fetchall():
+                qcols = [r[1] for r in cur.execute("PRAGMA table_info(QuoteEntity)").fetchall()]
+                has_qbg = "bg_color" in qcols
+                has_qul = "underline_color" in qcols
+                q_quote = (
+                    "SELECT page_id, layer_id, type, color, "
+                    + ("bg_color" if has_qbg else "0")
+                    + ", "
+                    + ("underline_color" if has_qul else "0")
+                    + ", rect_list FROM QuoteEntity"
+                )
+                for pid, lid, qtype, color, bg_color, ul_color, rect_list_str in cur.execute(q_quote).fetchall():
                     if visible_layers and lid and lid not in visible_layers:
                         continue
-                    quotes_by_page.setdefault(pid, []).append((qtype, color, rect_list_str))
+                    quotes_by_page.setdefault(pid, []).append((qtype, color, bg_color, ul_color, rect_list_str))
             except Exception:
                 pass
 
@@ -437,7 +577,7 @@ def convert_in_bytes_to_pdf(
 
         out_doc = pymupdf.open()
         scale = 72.0 / 150.0  # Notein coordinates are 150 DPI (A4 = 1240 x 1754)
-        pdf_page_idx = 0
+        fallback_pdf_idx = 0
 
         for pid in page_list:
             pinfo = pages_db.get(pid)
@@ -447,16 +587,25 @@ def convert_in_bytes_to_pdf(
             spec = pinfo["paper_spec"]
             pw = float(spec.get("preciseWidth") or spec.get("width") or 1240)
             ph = float(spec.get("preciseHeight") or spec.get("height") or 1754)
-            if pinfo["orientation"] == "HORIZONTAL" and pw < ph:
-                pw, ph = ph, pw
-            elif pinfo["orientation"] == "VERTICAL" and pw > ph:
-                pw, ph = ph, pw
 
             pad = pinfo["padding"]
             pad_l = float(pad.get("left", 0))
             pad_t = float(pad.get("top", 0))
             pad_r = float(pad.get("right", 0))
             pad_b = float(pad.get("bottom", 0))
+            has_padding = (pad_l > 0 or pad_t > 0 or pad_r > 0 or pad_b > 0)
+
+            # Notein only swaps paper_spec W/H by orientation on unpadded standard pages;
+            # on padded Custom pages, paper_spec.width ALREADY equals orig_w + pad_l + pad_r!
+            if not has_padding:
+                if pinfo["orientation"] == "HORIZONTAL" and pw < ph:
+                    pw, ph = ph, pw
+                elif pinfo["orientation"] == "VERTICAL" and pw > ph:
+                    pw, ph = ph, pw
+                orig_w, orig_h = pw, ph
+            else:
+                orig_w = max(50.0, pw - pad_l - pad_r)
+                orig_h = max(50.0, ph - pad_t - pad_b)
 
             decoded_strokes = [decode_stroke(rj, ib) for rj, ib in strokes_by_page.get(pid, [])]
             decoded_strokes = [s for s in decoded_strokes if len(s[0]) > 0]
@@ -470,7 +619,7 @@ def convert_in_bytes_to_pdf(
                 for _, _, l, t, r, b, _ in images_by_page.get(pid, []):
                     xs.extend([l, r])
                     ys.extend([t, b])
-                for _, _, _, l, t, r, b in textboxes_by_page.get(pid, []):
+                for _, _, _, _, l, t, r, b in textboxes_by_page.get(pid, []):
                     xs.extend([l, r])
                     ys.extend([t, b])
                 if xs and ys:
@@ -483,9 +632,10 @@ def convert_in_bytes_to_pdf(
                 canvas_h = max(200.0, max_y - min_y)
                 off_x, off_y = -min_x, -min_y
             else:
-                min_x, min_y = 0.0, 0.0
-                max_x = pw + pad_l + pad_r
-                max_y = ph + pad_t + pad_b
+                # In Notein, (0, 0) is top-left of the original unpadded page;
+                # left/top padding extends into [-pad_l, 0] and [-pad_t, 0].
+                min_x, min_y = -pad_l, -pad_t
+                max_x, max_y = orig_w + pad_r, orig_h + pad_b
                 for pts, _, _, _, _, _ in decoded_strokes:
                     for x, y, _ in pts:
                         if x < min_x:
@@ -505,51 +655,91 @@ def convert_in_bytes_to_pdf(
                         max_x = r + 10.0
                     if b > max_y:
                         max_y = b + 10.0
+                for _, _, _, _, l, t, r, b in textboxes_by_page.get(pid, []):
+                    if l < min_x:
+                        min_x = l - 10.0
+                    if t < min_y:
+                        min_y = t - 10.0
+                    if r > max_x:
+                        max_x = r + 10.0
+                    if b > max_y:
+                        max_y = b + 10.0
                 canvas_w = max_x - min_x
                 canvas_h = max_y - min_y
                 off_x, off_y = -min_x, -min_y
 
             page = out_doc.new_page(width=canvas_w * scale, height=canvas_h * scale)
 
-            if pinfo["source"] == 2 and src_pdf is not None and pdf_page_idx < len(src_pdf):
-                dest_rect = pymupdf.Rect(
-                    (off_x + pad_l) * scale,
-                    (off_y + pad_t) * scale,
-                    (off_x + pad_l + pw) * scale,
-                    (off_y + pad_t + ph) * scale,
-                )
-                try:
-                    page.show_pdf_page(dest_rect, src_pdf, pdf_page_idx)
-                except Exception:
-                    pass
-                pdf_page_idx += 1
+            # 1. Background: either embedded PDF page or Notein paper theme (color/lines/grid)
+            theme = pinfo.get("theme", {})
+            if pinfo["source"] == 2 and src_pdf is not None:
+                pnum = theme.get("pageNum") if isinstance(theme, dict) else None
+                if isinstance(pnum, int) and 0 <= pnum < len(src_pdf):
+                    use_idx = pnum
+                else:
+                    use_idx = fallback_pdf_idx
+                fallback_pdf_idx += 1
+                if 0 <= use_idx < len(src_pdf):
+                    dest_rect = pymupdf.Rect(
+                        off_x * scale,
+                        off_y * scale,
+                        (off_x + orig_w) * scale,
+                        (off_y + orig_h) * scale,
+                    )
+                    try:
+                        page.show_pdf_page(dest_rect, src_pdf, use_idx)
+                    except Exception:
+                        pass
+            else:
+                draw_paper_background(page, theme, canvas_w, canvas_h, scale)
 
-            for qtype, color, rect_list_str in quotes_by_page.get(pid, []):
+            # 2. Text Highlights & Underlines (QuoteEntity)
+            for qtype, color, bg_color, ul_color, rect_list_str in quotes_by_page.get(pid, []):
                 if not rect_list_str:
+                    continue
+                if not color and not bg_color and not ul_color:
                     continue
                 try:
                     rects = json.loads(rect_list_str)
-                    rgb, a = argb_int_to_rgba(color)
-                    sh = page.new_shape()
-                    for rc in rects:
-                        r_box = pymupdf.Rect(
-                            (rc["left"] + off_x) * scale,
-                            (rc["top"] + off_y) * scale,
-                            (rc["right"] + off_x) * scale,
-                            (rc["bottom"] + off_y) * scale,
-                        )
-                        sh.draw_rect(r_box)
-                    sh.finish(color=None, fill=rgb, fill_opacity=min(a, 0.35))
-                    sh.commit()
+                    hl_col = bg_color if bg_color else color
+                    if hl_col:
+                        rgb, a = argb_int_to_rgba(hl_col)
+                        if a > 0.01:
+                            sh = page.new_shape()
+                            for rc in rects:
+                                r_box = pymupdf.Rect(
+                                    (rc["left"] + off_x) * scale,
+                                    (rc["top"] + off_y) * scale,
+                                    (rc["right"] + off_x) * scale,
+                                    (rc["bottom"] + off_y) * scale,
+                                )
+                                sh.draw_rect(r_box)
+                            sh.finish(color=None, fill=rgb, fill_opacity=min(a, 0.35))
+                            sh.commit()
+                    if ul_color:
+                        rgb, a = argb_int_to_rgba(ul_color)
+                        if a > 0.01:
+                            sh = page.new_shape()
+                            for rc in rects:
+                                y_bot = (rc["bottom"] + off_y) * scale
+                                sh.draw_line(
+                                    pymupdf.Point((rc["left"] + off_x) * scale, y_bot),
+                                    pymupdf.Point((rc["right"] + off_x) * scale, y_bot),
+                                )
+                            sh.finish(color=rgb, width=1.2, stroke_opacity=a)
+                            sh.commit()
                 except Exception:
                     pass
 
+            # 3. Images (including rotated photos & resolved DualLinkRef screenshots)
             for iid, uri, l, t, r, b, rot in images_by_page.get(pid, []):
                 img_bytes = img_map.get(iid)
                 if not img_bytes and uri:
                     base_id = os.path.splitext(os.path.basename(uri))[0]
                     img_bytes = img_map.get(base_id)
                 if img_bytes:
+                    if abs(rot) > 0.1:
+                        img_bytes = rotate_image_bytes(img_bytes, rot)
                     rect = pymupdf.Rect(
                         (l + off_x) * scale,
                         (t + off_y) * scale,
@@ -562,6 +752,7 @@ def convert_in_bytes_to_pdf(
                         except Exception:
                             pass
 
+            # 4. Strokes (highlighters first, then pressure-sensitive pens)
             for is_hl_pass in (True, False):
                 sh = page.new_shape()
                 drew_any = False
@@ -594,6 +785,7 @@ def convert_in_bytes_to_pdf(
                 if drew_any:
                     sh.commit()
 
+            # 5. Shapes
             for color, width, pts_str, stype, fill_op in shapes_by_page.get(pid, []):
                 if not pts_str:
                     continue
@@ -619,26 +811,37 @@ def convert_in_bytes_to_pdf(
                 except Exception:
                     pass
 
-            for txt, tsize, color, l, t, r, b in textboxes_by_page.get(pid, []):
+            # 6. TextBoxes (with HTML linebreaks, font-size, color, bg_color, and overflow protection)
+            for txt, tsize, color, bg_col, l, t, r, b in textboxes_by_page.get(pid, []):
                 if not txt:
                     continue
-                clean_txt = html.unescape(re.sub(r"<[^>]+>", "", txt)).strip()
+                clean_txt, font_px, rgb = parse_html_textbox(txt, tsize, color)
                 if not clean_txt:
                     continue
-                rgb, _ = argb_int_to_rgba(color)
                 rect = pymupdf.Rect(
                     (l + off_x) * scale,
                     (t + off_y) * scale,
                     (r + off_x) * scale,
                     (b + off_y) * scale,
                 )
-                fs = max(6.0, float(tsize or 18.0) * scale * 0.7)
+                if bg_col:
+                    bg_rgb, bg_a = argb_int_to_rgba(bg_col)
+                    if bg_a > 0.02:
+                        sh = page.new_shape()
+                        sh.draw_rect(rect)
+                        sh.finish(color=None, fill=bg_rgb, fill_opacity=bg_a)
+                        sh.commit()
+                fs = max(6.0, font_px * scale * 0.85)
                 try:
-                    page.insert_textbox(rect, clean_txt, fontsize=fs, fontname="china-s", color=rgb)
+                    rc = page.insert_textbox(rect, clean_txt, fontsize=fs, fontname="china-s", color=rgb)
+                    # If text overflowed the box, expand downward & retry so zero text is dropped
+                    if rc < 0:
+                        expanded = pymupdf.Rect(rect.x0, rect.y0, rect.x1 + 20, max(rect.y1 + 200, page.rect.height))
+                        page.insert_textbox(expanded, clean_txt, fontsize=fs * 0.85, fontname="china-s", color=rgb)
                 except Exception:
                     pass
 
-            # Insert clickable cross-document PDF links for DualLinkRefEntity
+            # 7. Clickable cross-document PDF links for DualLinkRefEntity
             if note_id_to_pdf and pid in duallinks_by_page:
                 out_dir_cur = os.path.dirname(os.path.abspath(out_pdf_path))
                 for (l, t, r, b), src_note_id, src_id in duallinks_by_page[pid]:

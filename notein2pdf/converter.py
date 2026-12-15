@@ -271,7 +271,10 @@ def draw_pressure_stroke(
 
 
 def convert_in_bytes_to_pdf(
-    in_bytes: bytes, out_pdf_path: str, pressure_gamma: float = 1.35
+    in_bytes: bytes,
+    out_pdf_path: str,
+    pressure_gamma: float = 1.35,
+    note_id_to_pdf: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, str]:
     """Convert raw bytes of a Notein .in file to a vector PDF. Returns (page_count, status)."""
     with zipfile.ZipFile(io.BytesIO(in_bytes), "r") as izf:
@@ -358,11 +361,15 @@ def convert_in_bytes_to_pdf(
                 pass
 
             images_by_page = {}
+            link_ref_images = {}
             try:
                 for iid, uri, l, t, r, b, rot, pid, lid in cur.execute(
                     "SELECT id, uri, left, top, right, bottom, rotation, page_id, layer_id "
                     "FROM ImageEntity ORDER BY creation_time ASC"
                 ).fetchall():
+                    if pid == "link_ref":
+                        link_ref_images[iid] = (iid, uri, l, t, r, b, rot or 0.0)
+                        continue
                     if visible_layers and lid and lid not in visible_layers:
                         continue
                     images_by_page.setdefault(pid, []).append((iid, uri, l, t, r, b, rot or 0.0))
@@ -370,14 +377,48 @@ def convert_in_bytes_to_pdf(
                 pass
 
             textboxes_by_page = {}
+            link_ref_textboxes = {}
             try:
-                for pid, lid, txt, tsize, color, l, t, r, b in cur.execute(
-                    "SELECT page_id, layer_id, text, text_size, default_text_color, left, top, right, bottom "
+                for tid, pid, lid, txt, tsize, color, l, t, r, b in cur.execute(
+                    "SELECT id, page_id, layer_id, text, text_size, default_text_color, left, top, right, bottom "
                     "FROM TextBoxEntity ORDER BY creation_time ASC"
                 ).fetchall():
+                    if pid == "link_ref":
+                        link_ref_textboxes[tid] = (txt, tsize, color, l, t, r, b)
+                        continue
                     if visible_layers and lid and lid not in visible_layers:
                         continue
                     textboxes_by_page.setdefault(pid, []).append((txt, tsize, color, l, t, r, b))
+            except Exception:
+                pass
+
+            # Resolve Notein DualLinkRefEntity (cross-note cropped screenshot excerpts + hyperlinks)
+            duallinks_by_page = {}
+            try:
+                for dl_id, pid, item_id, src_id, src_note_id, bounds_str, dl_l, dl_t, dl_r, dl_b in cur.execute(
+                    "SELECT id, page_id, item_id, source_id, source_note_id, bounds, left, top, right, bottom "
+                    "FROM DualLinkRefEntity ORDER BY creation_time ASC"
+                ).fetchall():
+                    if not pid:
+                        continue
+                    # Attach the referenced image or textbox onto the actual page_id
+                    rect_tuple = None
+                    if item_id in link_ref_images:
+                        img_entry = link_ref_images[item_id]
+                        images_by_page.setdefault(pid, []).append(img_entry)
+                        rect_tuple = (img_entry[2], img_entry[3], img_entry[4], img_entry[5])
+                    elif item_id in link_ref_textboxes:
+                        tb_entry = link_ref_textboxes[item_id]
+                        textboxes_by_page.setdefault(pid, []).append(tb_entry)
+                        rect_tuple = (tb_entry[3], tb_entry[4], tb_entry[5], tb_entry[6])
+                    elif bounds_str:
+                        try:
+                            bd = json.loads(bounds_str)
+                            rect_tuple = (float(bd["left"]), float(bd["top"]), float(bd["right"]), float(bd["bottom"]))
+                        except Exception:
+                            rect_tuple = (dl_l, dl_t, dl_r, dl_b)
+                    if rect_tuple and src_note_id:
+                        duallinks_by_page.setdefault(pid, []).append((rect_tuple, src_note_id, src_id))
             except Exception:
                 pass
 
@@ -597,6 +638,33 @@ def convert_in_bytes_to_pdf(
                 except Exception:
                     pass
 
+            # Insert clickable cross-document PDF links for DualLinkRefEntity
+            if note_id_to_pdf and pid in duallinks_by_page:
+                out_dir_cur = os.path.dirname(os.path.abspath(out_pdf_path))
+                for (l, t, r, b), src_note_id, src_id in duallinks_by_page[pid]:
+                    target_pdf = note_id_to_pdf.get(src_note_id)
+                    if not target_pdf:
+                        continue
+                    try:
+                        rel_target = os.path.relpath(os.path.abspath(target_pdf), out_dir_cur).replace("\\", "/")
+                        link_rect = pymupdf.Rect(
+                            (l + off_x) * scale,
+                            (t + off_y) * scale,
+                            (r + off_x) * scale,
+                            (b + off_y) * scale,
+                        )
+                        if link_rect.width > 1 and link_rect.height > 1:
+                            page.insert_link(
+                                {
+                                    "kind": pymupdf.LINK_GOTOR,
+                                    "from": link_rect,
+                                    "file": rel_target,
+                                    "page": 0,
+                                }
+                            )
+                    except Exception:
+                        pass
+
         if src_pdf is not None:
             src_pdf.close()
 
@@ -621,11 +689,13 @@ def convert_single_in_file(
 
 
 def _worker_zip_entry(args):
-    zip_path, entry_name, out_pdf_path, gamma = args
+    zip_path, entry_name, out_pdf_path, gamma, note_id_to_pdf = args
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             in_bytes = zf.read(entry_name)
-        npg, status = convert_in_bytes_to_pdf(in_bytes, out_pdf_path, pressure_gamma=gamma)
+        npg, status = convert_in_bytes_to_pdf(
+            in_bytes, out_pdf_path, pressure_gamma=gamma, note_id_to_pdf=note_id_to_pdf
+        )
         return (entry_name, out_pdf_path, npg, status)
     except Exception as e:
         return (entry_name, out_pdf_path, 0, f"ERR: {e}")
@@ -689,7 +759,8 @@ def convert_backup_zip(
                 best_by_uuid[uid] = (score, entry, meta)
 
     used_paths = set()
-    tasks = []
+    note_id_to_pdf: Dict[str, str] = {}
+    planned = []
     for uid, (_, entry, meta) in best_by_uuid.items():
         rel_dir = get_folder_relpath(meta.get("parentId"), meta.get("inTrashBin", False))
         if rel_dir is None:
@@ -702,7 +773,10 @@ def convert_backup_zip(
             out_path = os.path.join(out_root, rel_dir, f"{title}_{idx}.pdf")
             idx += 1
         used_paths.add(out_path.lower())
-        tasks.append((zip_path, entry, out_path, pressure_gamma))
+        note_id_to_pdf[uid] = out_path
+        planned.append((entry, out_path))
+
+    tasks = [(zip_path, entry, out_path, pressure_gamma, note_id_to_pdf) for entry, out_path in planned]
 
     ok_cnt = 0
     empty_cnt = 0
